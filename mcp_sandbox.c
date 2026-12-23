@@ -17,9 +17,12 @@
 #else
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -354,6 +357,113 @@ static int write_map(const char *path, const char *value) {
     return 0;
 }
 
+static void stop_namespace(int signal_number) {
+    /* Exiting delivers the parent-death signal to namespace PID 1. */
+    _exit(128 + signal_number);
+}
+
+/* The launcher waits for PID 1. PID 1 in turn reaps orphaned commands so the
+ * MCP server can retain its normal signal handling and wait for its own jobs. */
+static int wait_for_server(pid_t child, int reap_orphans) {
+    close(STDIN_FILENO);
+    close(STDOUT_FILENO);
+
+    for (;;) {
+        int status;
+        pid_t exited = waitpid(reap_orphans ? -1 : child, &status, 0);
+        if (exited < 0) {
+            if (errno == EINTR) continue;
+            return sandbox_error("waitpid");
+        }
+        if (exited == child) {
+            child_exit_code = WIFEXITED(status) ? WEXITSTATUS(status)
+                                                : 128 + WTERMSIG(status);
+            return 1;
+        }
+    }
+}
+
+static int enter_pid_namespace(void) {
+    /* The pipe closes if the launcher dies before PR_SET_PDEATHSIG takes
+     * effect. getppid() cannot make this check across the PID namespace. */
+    int launcher_lifetime[2];
+    if (pipe2(launcher_lifetime, O_CLOEXEC | O_NONBLOCK) != 0)
+        return sandbox_error("pipe2 for namespace launcher");
+
+    const int stop_signals[] = { SIGTERM, SIGINT, SIGHUP };
+    sigset_t blocked, original_mask;
+    sigemptyset(&blocked);
+    for (size_t i = 0; i < sizeof(stop_signals) / sizeof(stop_signals[0]); i++)
+        sigaddset(&blocked, stop_signals[i]);
+    if (sigprocmask(SIG_BLOCK, &blocked, &original_mask) != 0) {
+        int result = sandbox_error("block launcher signals");
+        close(launcher_lifetime[0]);
+        close(launcher_lifetime[1]);
+        return result;
+    }
+
+    pid_t child = fork();
+    if (child == 0) {
+        close(launcher_lifetime[1]);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0)
+            return sandbox_error("prctl PR_SET_PDEATHSIG");
+        char unused;
+        ssize_t count;
+        do {
+            count = read(launcher_lifetime[0], &unused, 1);
+        } while (count < 0 && errno == EINTR);
+        if (count == 0) _exit(1);
+        if (count != -1 || errno != EAGAIN)
+            return sandbox_error("check namespace launcher");
+        close(launcher_lifetime[0]);
+        if (sigprocmask(SIG_SETMASK, &original_mask, NULL) != 0)
+            return sandbox_error("restore namespace signal mask");
+        return 0;
+    }
+
+    int result = -1;
+    if (child < 0) {
+        sandbox_error("fork PID namespace init");
+    } else {
+        struct sigaction stop = { .sa_handler = stop_namespace };
+        sigemptyset(&stop.sa_mask);
+        result = 0;
+        for (size_t i = 0; i < sizeof(stop_signals) / sizeof(stop_signals[0]); i++) {
+            if (sigaction(stop_signals[i], &stop, NULL) != 0) {
+                result = sandbox_error("install launcher signal handler");
+                break;
+            }
+        }
+    }
+
+    close(launcher_lifetime[0]);
+    if (sigprocmask(SIG_SETMASK, &original_mask, NULL) != 0)
+        result = sandbox_error("restore launcher signal mask");
+    if (child > 0) {
+        if (result < 0) kill(child, SIGKILL);
+        int waited = wait_for_server(child, 0);
+        if (result == 0) result = waited;
+    }
+    close(launcher_lifetime[1]);
+    return result;
+}
+
+static int mount_proc(void) {
+    if (mkdir("/proc", 0555) != 0 && errno != EEXIST)
+        return sandbox_error("mkdir /proc");
+
+    int proc_dir = open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (proc_dir < 0) return sandbox_error("open /proc mount point");
+    int result = 0;
+    if (fchdir(proc_dir) != 0)
+        result = sandbox_error("enter /proc mount point");
+    else if (mount("proc", ".", "proc", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0)
+        result = sandbox_error("mount /proc");
+    close(proc_dir);
+    if (chdir("/") != 0) return sandbox_error("restore working directory /");
+    return result;
+}
+
 int mcp_sandbox_enter(const char *root_dir, char *visible_root, size_t visible_root_size) {
     char root[PATH_MAX];
     uid_t host_uid = getuid();
@@ -364,8 +474,8 @@ int mcp_sandbox_enter(const char *root_dir, char *visible_root, size_t visible_r
         return sandbox_error("root directory");
     }
     if (!realpath(root_dir, root)) return sandbox_error("realpath");
-    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0)
-        return sandbox_error("unshare(CLONE_NEWUSER | CLONE_NEWNS)");
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) != 0)
+        return sandbox_error("unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)");
 
     int fd = open("/proc/self/setgroups", O_WRONLY);
     if (fd >= 0) {
@@ -385,6 +495,9 @@ int mcp_sandbox_enter(const char *root_dir, char *visible_root, size_t visible_r
     snprintf(map, sizeof(map), "0 %ld 1\n", (long)host_gid);
     if (write_map("/proc/self/gid_map", map) != 0)
         return sandbox_error("write /proc/self/gid_map");
+
+    int result = enter_pid_namespace();
+    if (result != 0) return result;
 
     if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0)
         return sandbox_error("mount / private");
@@ -423,10 +536,23 @@ int mcp_sandbox_enter(const char *root_dir, char *visible_root, size_t visible_r
         return sandbox_error("pivot_root");
     }
     if (chdir("/") != 0) return sandbox_error("chdir /");
+    /* The kernel checks the inherited procfs visibility when an unprivileged
+     * user namespace mounts procfs. Keep the old root attached until then. */
+    int proc_result = mount_proc();
+    int proc_errno = errno;
     if (umount2(visible_old_root, MNT_DETACH) != 0)
         return sandbox_error("unmount /tmp/.old");
     if (rmdir(visible_old_root) != 0 && errno != ENOENT)
         return sandbox_error("rmdir /tmp/.old");
+    if (proc_result != 0) {
+        errno = proc_errno;
+        return -1;
+    }
+
+    pid_t server = fork();
+    if (server < 0) return sandbox_error("fork MCP server");
+    if (server > 0) return wait_for_server(server, 1);
+
     if (visible_root && visible_root_size > 0) {
         snprintf(visible_root, visible_root_size, "/");
     }

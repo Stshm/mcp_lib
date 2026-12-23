@@ -2,9 +2,9 @@
 
 `libmcp_core.a` contains the parts shared by local MCP servers:
 
-- `mcp_sandbox_enter()` selects the platform sandbox: Linux uses a user/mount
-  namespace plus `pivot_root`; Windows brokers the same command line into an
-  AppContainer child.
+- `mcp_sandbox_enter()` selects the platform sandbox: Linux uses user, mount,
+  and PID namespaces with `pivot_root` and mounts a read-only procfs at `/proc`.
+  Windows brokers the same command line into an AppContainer child.
 - `mcp_path_resolve()` and `mcp_path_to_virtual()` form a small SQLite-VFS-like
   path backend. MCP paths remain `/directory/file` on every OS while native
   drive/UNC paths stay inside this layer.
@@ -25,8 +25,9 @@ static void dispatch(json_object *request, void *userdata) {
 
 int main(void) {
     char root[4096];
-    if (mcp_sandbox_enter("/path/to/worktree", root, sizeof(root)) != 0)
-        return 1;
+    int sandbox_result = mcp_sandbox_enter("/path/to/worktree", root, sizeof(root));
+    if (sandbox_result < 0) return 1;
+    if (sandbox_result > 0) return mcp_sandbox_child_exit_code();
     return mcp_transport_run(dispatch, NULL);
 }
 ```

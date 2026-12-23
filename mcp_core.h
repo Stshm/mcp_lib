@@ -16,9 +16,9 @@ typedef void (*mcp_request_handler)(json_object *request, void *userdata);
 /*
  * Enter the platform sandbox rooted at root_dir.
  *
- * Linux enters a user/mount namespace in the current process.  Windows first
- * launches the same command line in an AppContainer and returns 1 from the
- * broker process; the AppContainer child returns 0 and continues normally.
+ * Linux runs the server in user, mount, and PID namespaces. Windows runs it
+ * in an AppContainer. The server returns 0 and continues normally. Supervising
+ * processes return 1 once the child exits.
  */
 int mcp_sandbox_enter(const char *root_dir, char *visible_root, size_t visible_root_size);
 
